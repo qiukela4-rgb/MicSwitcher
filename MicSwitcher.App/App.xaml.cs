@@ -17,6 +17,7 @@ public partial class App : System.Windows.Application
     private TrayIconHost? _trayHost;
     private TrayMenuBuilder? _trayMenu;
     private SettingsWindow? _settingsWindow;
+    private PerformanceMonitor? _performanceMonitor;
     private static HotkeyService? _hotkeyService;
     private static readonly IReadOnlyDictionary<string, bool> EmptyStatus = new Dictionary<string, bool>();
 
@@ -63,6 +64,10 @@ public partial class App : System.Windows.Application
         _singleInstance.StartListening(ShowSettings);
 
         base.OnStartup(e);
+
+        // 运行时观测：每 60 秒输出一行进程性能指标到诊断日志。
+        _performanceMonitor = new PerformanceMonitor(DiagnosticsService.Log);
+        _performanceMonitor.Start();
 
         _config = AppConfig.Load();
 
@@ -240,8 +245,11 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         DiagnosticsService.Log("退出：OnExit");
+        _performanceMonitor?.Dispose();
+        _performanceMonitor = null;
         _hotkeyService?.Dispose();
         _singleInstance?.Dispose();
+        DiagnosticsService.Flush();
         base.OnExit(e);
     }
 }

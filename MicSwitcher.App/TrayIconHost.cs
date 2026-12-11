@@ -55,7 +55,7 @@ internal sealed class TrayIconHost : IDisposable
 
             // 兜底：有些环境不广播 TaskbarCreated，改为定时核对任务栏进程 ID
             _trayOwnerPid = GetTrayOwnerPid();
-            _trayWatchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _trayWatchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
             _trayWatchdog.Tick += (_, _) => CheckTrayAlive();
             _trayWatchdog.Start();
 

@@ -29,7 +29,7 @@ public sealed class DeviceWatcher : IDisposable
     /// <summary>轮询出错。</summary>
     public event EventHandler<Exception>? Error;
 
-    public DeviceWatcher(AudioDeviceService audio, int intervalMs = 1500)
+    public DeviceWatcher(AudioDeviceService audio, int intervalMs = 3000)
     {
         _audio = audio;
         _timer = new System.Timers.Timer(intervalMs) { AutoReset = true };
@@ -47,7 +47,7 @@ public sealed class DeviceWatcher : IDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(DeviceWatcher));
 
         // 枚举放在锁外：COM 调用可能因音频服务忙而阻塞，持锁会把 Stop 一起卡住
-        var baseline = _audio.EnumerateDevices(AudioFlow.Capture).Select(d => d.Id).ToHashSet();
+        var baseline = _audio.EnumerateDeviceIds(AudioFlow.Capture).ToHashSet();
 
         lock (_gate)
         {
@@ -80,9 +80,8 @@ public sealed class DeviceWatcher : IDisposable
             if (!_running) return;
         }
 
-        // 枚举在锁外
-        var devices = _audio.EnumerateDevices(AudioFlow.Capture);
-        var ids = devices.Select(d => d.Id).ToList();
+        // 枚举在锁外。日常轮询只做轻量 id 枚举，避免全量读取设备属性
+        var ids = _audio.EnumerateDeviceIds(AudioFlow.Capture);
 
         List<string> arrivedIds;
         lock (_gate)
@@ -96,7 +95,8 @@ public sealed class DeviceWatcher : IDisposable
 
         if (arrivedIds.Count == 0) return;
 
-        var byId = devices.ToDictionary(d => d.Id);
+        // 仅在有新设备时才做一次全量枚举，用于填充事件载荷
+        var byId = _audio.EnumerateDevices(AudioFlow.Capture).ToDictionary(d => d.Id);
         foreach (var id in arrivedIds)
         {
             if (byId.TryGetValue(id, out var dev))

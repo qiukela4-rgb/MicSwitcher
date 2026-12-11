@@ -73,7 +73,7 @@ public sealed class DefaultGuard : IDisposable, IMMNotificationClient
     /// <summary>守护执行出错时触发。</summary>
     public event EventHandler<Exception>? Error;
 
-    public DefaultGuard(AudioDeviceService audio, int pollIntervalMs = 1000)
+    public DefaultGuard(AudioDeviceService audio, int pollIntervalMs = 2000)
     {
         _audio = audio;
         _pollTimer = new System.Timers.Timer(pollIntervalMs) { AutoReset = true };

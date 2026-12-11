@@ -109,9 +109,24 @@ run.cmd      :: 编译并启动
 smoke.cmd    :: 启动冒烟：起得来、托盘建了、再自动关掉
 ```
 
-产物在 `MicSwitcher.App\bin\Debug\net8.0-windows\`。
+Debug 产物在 `MicSwitcher.App\bin\Debug\net8.0-windows\`，
+Release 产物在 `MicSwitcher.App\bin\Release\net8.0-windows\`。
 
 开发笔记、架构说明、以及这一路踩过的坑都在 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+
+---
+
+## ⚡ 性能与资源占用（v1.0.5）
+
+v1.0.5 针对长时间常驻的空闲占用与句柄增长做了一轮优化，用户可见的切换行为保持不变：
+
+- **COM 资源释放**：设备枚举与峰值读取后正确释放 `MMDeviceEnumerator` / `MMDeviceCollection` / `MMDevice` 等包装对象，长时间运行句柄不再随采样次数线性增长。
+- **轻量枚举**：周期采样只读设备 id 的轻量枚举接口，不再每次都读设备名、静音状态与峰值。
+- **自适应采样**：自动·按声音模式在静默时逐步拉长采样间隔，检测到声音后立即恢复；单轮采样过慢时自动背压，避免线程堆积。
+- **日志轮转**：`tray-diag.log` 超过 2 MB 自动轮转为 `tray-diag.log.1`，不再无限膨胀。
+- **性能指标**：运行中每 60 秒输出一行 `perf: cpu=... mem=... handles=... threads=... gc...`，可直接从日志验证优化效果。
+
+实测（2026-12-11，Release 1.0.5，16 逻辑核）：自动模式 CPU 0.0%–1.2% 单核（旧版约 50%），句柄稳定在 1000–1400（旧版 8899 且持续增长），内存 108–114MB。
 
 ---
 

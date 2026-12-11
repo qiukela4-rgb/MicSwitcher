@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using MicSwitcher.Core.Audio;
 
 namespace MicSwitcher.Core.AutoSwitch;
@@ -15,6 +16,7 @@ public sealed class AutoSwitchEventArgs : EventArgs
 /// 电平探测自动切换引擎。
 /// 周期性采样所有麦克风峰值，维护滑动窗口平均电平，
 /// 把"窗口内持续有声且最强"的麦克风自动设为默认。
+/// 采样热路径只做轻量 id 枚举 + 实测峰值，并按静默/信号自适应调整采样间隔。
 /// </summary>
 public sealed class LevelMonitor : IDisposable
 {
@@ -24,7 +26,17 @@ public sealed class LevelMonitor : IDisposable
     private readonly ConcurrentDictionary<string, Queue<float>> _windows = new();
     private readonly object _switchLock = new();
 
+    // ---- 采样热路径复用缓冲（受 _sampling 门闩保护，单线程使用，避免每轮临时分配） ----
+    private readonly List<string> _activeIds = new();
+    private readonly Dictionary<string, float> _peaks = new();
+    private readonly Dictionary<string, float> _averages = new();
+    private readonly List<DeviceLevel> _levels = new();
+    // 设备 id→名称缓存（设备变化时低频刷新，供虚拟声卡判定）
+    private readonly Dictionary<string, string> _nameCache = new();
+
     // ---- 可调参数（运行时可改，见 Configure） ----
+    private int _baseIntervalMs;           // 用户设定的基础采样间隔（自适应以此为基准）
+    private int _idleStreak;               // 连续静默轮数（自适应输入）
     private int _windowSamples;            // 滑动窗口样本数
     private float _silenceThreshold;       // 低于此峰值视为静音
     private int _debounceSamples;          // 新设备需连续达标样本数才切换（防抖）
@@ -48,7 +60,7 @@ public sealed class LevelMonitor : IDisposable
     /// <summary>采样发生异常时触发（如设备全部消失）。</summary>
     public event EventHandler<Exception>? Error;
 
-    /// <summary>周期性电平跟踪输出（每约 6 秒一次），用于排查“为什么不切换”。</summary>
+    /// <summary>周期性电平与采样间隔跟踪输出，用于排查“为什么不切换”。</summary>
     public Action<string>? Trace { get; set; }
 
     public LevelMonitor(
@@ -59,11 +71,12 @@ public sealed class LevelMonitor : IDisposable
         int debounceSamples = 3)      // 连续 3 次采样都达标才切
     {
         _audio = audio;
+        _baseIntervalMs = Math.Max(50, intervalMs);
         _windowSamples = Math.Max(1, windowSamples);
         _silenceThreshold = silenceThreshold;
         _debounceSamples = Math.Max(1, debounceSamples);
 
-        _timer = new System.Timers.Timer(intervalMs) { AutoReset = true };
+        _timer = new System.Timers.Timer(_baseIntervalMs) { AutoReset = true };
         _timer.Elapsed += (_, _) => SafeSample();
     }
 
@@ -88,7 +101,12 @@ public sealed class LevelMonitor : IDisposable
             _pendingCount = 0;
         }
         if (excludedDevices is not null) _excluded = excludedDevices.ToHashSet();
-        if (intervalMs is { } iv && iv > 0) _timer.Interval = Math.Max(50, iv);
+        if (intervalMs is { } iv && iv > 0)
+        {
+            _baseIntervalMs = Math.Max(50, iv);
+            _idleStreak = 0;
+            _timer.Interval = _baseIntervalMs;
+        }
     }
 
     /// <summary>启动自动模式。</summary>
@@ -97,6 +115,9 @@ public sealed class LevelMonitor : IDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(LevelMonitor));
         _enabled = true;
         _windows.Clear();
+        _nameCache.Clear();
+        _idleStreak = 0;
+        _timer.Interval = _baseIntervalMs;
         _currentWinnerId = _audio.GetDefaultDeviceId(AudioFlow.Capture);
         _pendingId = null;
         _pendingCount = 0;
@@ -109,6 +130,8 @@ public sealed class LevelMonitor : IDisposable
         _enabled = false;
         _timer.Stop();
         _windows.Clear();
+        _nameCache.Clear();
+        _idleStreak = 0;
         _pendingId = null;
         _pendingCount = 0;
         _peakReader.Sync(Array.Empty<string>());   // 关掉所有实测通道
@@ -122,9 +145,11 @@ public sealed class LevelMonitor : IDisposable
         // 不设门闩就会并发进来：窗口被重复累加、同一轮判两次、可能重复调用设默认设备。
         if (Interlocked.CompareExchange(ref _sampling, 1, 0) != 0) return;
 
+        long startTs = Stopwatch.GetTimestamp();
+        bool hadSignal = false;
         try
         {
-            Sample();
+            hadSignal = Sample();
         }
         catch (Exception ex)
         {
@@ -132,68 +157,98 @@ public sealed class LevelMonitor : IDisposable
         }
         finally
         {
+            long elapsedMs = (long)((Stopwatch.GetTimestamp() - startTs) * 1000.0 / Stopwatch.Frequency);
+            ApplyAdaptive(hadSignal, elapsedMs);
             Interlocked.Exchange(ref _sampling, 0);
         }
     }
 
-    private void Sample()
+    /// <summary>按本轮是否有信号与采样耗时，计算下一轮采样间隔并写回定时器。</summary>
+    private void ApplyAdaptive(bool hadSignal, long elapsedMs)
     {
-        var devices = _audio.EnumerateDevices(AudioFlow.Capture)
-            .Where(d => !_excluded.Contains(d.Id))
-            .ToList();
-        if (devices.Count == 0) return;
+        var decision = AdaptiveSamplePolicy.Next(_baseIntervalMs, _idleStreak, hadSignal, elapsedMs);
+        _idleStreak = decision.NextIdleStreak;
 
-        // 用实测峰值替换系统峰值表（系统表对虚拟声卡恒为 0）
-        _peakReader.Sync(devices.Select(d => d.Id));
-        devices = devices.Select(d =>
+        int previous = (int)_timer.Interval;
+        if (decision.NextIntervalMs != previous)
         {
-            float measured = _peakReader.GetPeak(d.Id);
-            return measured < 0f ? d : d with { PeakValue = measured };
-        }).ToList();
+            _timer.Interval = decision.NextIntervalMs;
+            string reason = hadSignal
+                ? "检测到信号，恢复基础间隔"
+                : $"静默 {decision.NextIdleStreak} 轮降频";
+            bool backpressure = elapsedMs > _baseIntervalMs * 0.8;
+            Trace?.Invoke($"采样间隔调整: {previous}ms → {decision.NextIntervalMs}ms（{reason}"
+                + (backpressure ? "，单轮耗时过长触发背压" : "") + "）");
+        }
+    }
+
+    /// <summary>执行一轮采样，返回本轮是否检测到有效电平（供自适应策略判断）。</summary>
+    private bool Sample()
+    {
+        // 一次轻量枚举同时拿到活动设备 id 与默认 id，不读取名称/静音/系统峰值。
+        var (allIds, defaultId) = _audio.EnumerateDeviceIdsAndDefault(AudioFlow.Capture);
+        EnsureNameCache(allIds);
+
+        _activeIds.Clear();
+        foreach (var id in allIds)
+        {
+            if (!_excluded.Contains(id)) _activeIds.Add(id);
+        }
+        if (_activeIds.Count == 0) return false;
+
+        // 用实测峰值替换系统峰值表（系统表对虚拟声卡恒为 0）。Sync 在集合不变时是廉价空操作。
+        _peakReader.Sync(_activeIds);
+        _peaks.Clear();
+        bool hadSignal = false;
+        foreach (var id in _activeIds)
+        {
+            float peak = _peakReader.GetPeak(id);
+            if (peak < 0f) peak = 0f;
+            _peaks[id] = peak;
+            if (peak >= _silenceThreshold) hadSignal = true;
+        }
 
         // ---- 先处理「当前默认设备已经不存在」的情况 ----
         // 否则会死锁：默认设备被禁用后，剩下的麦克风不是默认设备，
         // 电平可能一直读 0，于是永远等不到“够响”而不会切换，结果整机没输入。
-        var defaultId = _audio.GetDefaultDeviceId(AudioFlow.Capture);
-        bool defaultGone = string.IsNullOrEmpty(defaultId) || devices.All(d => d.Id != defaultId);
+        bool defaultGone = string.IsNullOrEmpty(defaultId) || !_activeIds.Contains(defaultId);
         if (defaultGone)
         {
-            RecoverFromMissingDefault(devices);
-            return;
+            RecoverFromMissingDefault();
+            return hadSignal;
         }
 
         // 更新每个设备的滑动窗口，并求窗口平均电平
-        var averages = new Dictionary<string, float>();
-        foreach (var dev in devices)
+        _averages.Clear();
+        foreach (var id in _activeIds)
         {
-            var q = _windows.GetOrAdd(dev.Id, _ => new Queue<float>());
+            var q = _windows.GetOrAdd(id, _ => new Queue<float>());
             lock (q)
             {
-                q.Enqueue(dev.PeakValue);
+                q.Enqueue(_peaks[id]);
                 while (q.Count > _windowSamples) q.Dequeue();
-                averages[dev.Id] = q.Average();
+                _averages[id] = q.Average();
             }
         }
 
-        // 设备拔掉后它的滑动窗口再也不会被读到，长期运行（不切模式）会一直堆着，
-        // 顺手清掉。
-        if (_windows.Count > devices.Count)
+        // 设备拔掉后它的滑动窗口再也不会被读到，长期运行（不切模式）会一直堆着，顺手清掉。
+        if (_windows.Count > _activeIds.Count)
         {
-            var live = devices.Select(d => d.Id).ToHashSet();
             foreach (var id in _windows.Keys)
             {
-                if (!live.Contains(id)) _windows.TryRemove(id, out _);
+                if (!_activeIds.Contains(id)) _windows.TryRemove(id, out _);
             }
         }
 
         // 判定交给纯函数：规则与「枚举设备/设默认设备」的副作用分离，判定表可单测。
-        // 顺序沿用 devices（即优先级排序后的顺序），平局时靠前者胜，结果确定。
-        var levels = devices.Select(d => new DeviceLevel(d.Id, averages[d.Id])).ToList();
+        // 顺序沿用 _activeIds（即优先级排序后的顺序），平局时靠前者胜，结果确定。
+        _levels.Clear();
+        foreach (var id in _activeIds) _levels.Add(new DeviceLevel(id, _averages[id]));
 
         lock (_switchLock)
         {
             var decision = SwitchPolicy.Evaluate(
-                levels, _currentWinnerId, _pendingId, _pendingCount,
+                _levels, _currentWinnerId, _pendingId, _pendingCount,
                 _silenceThreshold, _debounceSamples);
 
             // 防抖状态按判定结果推进（Silent / SameAsCurrent 会清零，NewCandidate 重新计数）
@@ -203,7 +258,7 @@ public sealed class LevelMonitor : IDisposable
             if (++_sampleSeq % 20 == 0)
             {
                 Trace?.Invoke("电平跟踪: " + string.Join(", ",
-                    devices.Select(d => $"{d.FriendlyName}={averages.GetValueOrDefault(d.Id):0.0000}"))
+                    _activeIds.Select(id => $"{ShortId(id)}={_averages.GetValueOrDefault(id):0.0000}"))
                     + $" | 阈值={_silenceThreshold:0.0000} 最响={ShortId(decision.BestId)}"
                     + $" 当前={ShortId(_currentWinnerId)} 判定={decision.Reason}");
             }
@@ -211,29 +266,33 @@ public sealed class LevelMonitor : IDisposable
             if (decision.Reason == DecisionReason.Silent)
             {
                 // 没人说话：如果现在占的是虚拟声卡，就换到真实设备上待命
-                TryPreferPhysical(devices);
-                return;
+                TryPreferPhysical();
+                return hadSignal;
             }
 
             if (decision.Action != SwitchAction.Switch || decision.BestId is null)
-                return;   // 无需切换，防抖状态已写回
+                return hadSignal;   // 无需切换，防抖状态已写回
 
             // 防抖通过，执行切换
             var bestId = decision.BestId;
-            var to = devices.First(d => d.Id == bestId);
-            var from = devices.FirstOrDefault(d => d.Id == _currentWinnerId);
             try
             {
                 _audio.SetDefaultDevice(bestId, SyncCommunicationRole);
+
+                AudioDeviceInfo? from = null;
+                if (_currentWinnerId is not null && _activeIds.Contains(_currentWinnerId))
+                    from = ResolveInfo(_currentWinnerId, _averages.GetValueOrDefault(_currentWinnerId));
+
                 _currentWinnerId = bestId;
 
                 if (from is not null)
                 {
+                    var to = ResolveInfo(bestId, _averages.GetValueOrDefault(bestId));
                     Switched?.Invoke(this, new AutoSwitchEventArgs
                     {
                         From = from,
                         To = to,
-                        WinningLevel = averages.GetValueOrDefault(bestId),
+                        WinningLevel = _averages.GetValueOrDefault(bestId),
                     });
                 }
             }
@@ -242,6 +301,7 @@ public sealed class LevelMonitor : IDisposable
                 Error?.Invoke(this, ex);
             }
         }
+        return hadSignal;
     }
 
     /// <summary>日志里只显示设备 id 的前 24 个字符。</summary>
@@ -249,55 +309,103 @@ public sealed class LevelMonitor : IDisposable
         => id is null ? "null" : id[..Math.Min(24, id.Length)];
 
     /// <summary>
+    /// 仅当出现新设备 id 时低频枚举一次名称，填充 id→名称缓存。
+    /// 采样热路径据此判定虚拟声卡，避免每轮都读取设备名。
+    /// </summary>
+    private void EnsureNameCache(IReadOnlyList<string> ids)
+    {
+        bool needRefresh = _nameCache.Count != ids.Count;
+        if (!needRefresh)
+        {
+            foreach (var id in ids)
+            {
+                if (!_nameCache.ContainsKey(id)) { needRefresh = true; break; }
+            }
+        }
+        if (!needRefresh) return;
+
+        _nameCache.Clear();
+        foreach (var d in _audio.EnumerateDevices(AudioFlow.Capture))
+            _nameCache[d.Id] = d.FriendlyName;
+    }
+
+    /// <summary>用缓存的设备名判定是否虚拟声卡（热路径不读名称）。</summary>
+    private bool IsVirtualDevice(string id)
+        => VirtualDeviceDetector.IsVirtual(_nameCache.GetValueOrDefault(id), id);
+
+    /// <summary>
+    /// 低频切换路径才解析完整设备信息（取友好名供 UI 通知）。
+    /// 采样热路径不读名称；若目标设备已消失则回退为仅含 id 的快照。
+    /// </summary>
+    private AudioDeviceInfo ResolveInfo(string id, float peak)
+    {
+        foreach (var d in _audio.EnumerateDevices(AudioFlow.Capture))
+        {
+            if (d.Id == id) return d with { PeakValue = peak };
+        }
+        return new AudioDeviceInfo(id, id, AudioFlow.Capture, false, false, peak, DeviceState.Active);
+    }
+
+    /// <summary>
     /// 都没声音时，如果当前默认是「虚拟声卡」而又有真实设备可用，
     /// 就把默认切到真实设备上待命（虚拟声卡常静音，不该一直占着）。
     /// </summary>
-    private void TryPreferPhysical(IReadOnlyList<AudioDeviceInfo> devices)
+    private void TryPreferPhysical()
     {
         if (!_preferPhysical) return;
+        if (_currentWinnerId is null || !_activeIds.Contains(_currentWinnerId)) return;
+        if (!IsVirtualDevice(_currentWinnerId)) return;   // 已经是真实设备，不动
 
-        var current = devices.FirstOrDefault(d => d.Id == _currentWinnerId);
-        if (current is null) return;
-        if (!VirtualDeviceDetector.IsVirtual(current)) return;   // 已经是真实设备，不动
+        var physicalId = BestPhysical();
+        if (physicalId is null || physicalId == _currentWinnerId) return;
 
-        var physical = BestPhysical(devices);
-        if (physical is null || physical.Id == current.Id) return;
-
-        try
+        lock (_switchLock)
         {
-            _audio.SetDefaultDevice(physical.Id, SyncCommunicationRole);
-            _currentWinnerId = physical.Id;
+            if (!_preferPhysical || _currentWinnerId is null || !_activeIds.Contains(_currentWinnerId)) return;
+            if (!IsVirtualDevice(_currentWinnerId)) return;
 
-            Switched?.Invoke(this, new AutoSwitchEventArgs
+            try
             {
-                From = current,
-                To = physical,
-                WinningLevel = 0f,
-            });
-        }
-        catch (Exception ex)
-        {
-            Error?.Invoke(this, ex);
+                var from = ResolveInfo(_currentWinnerId, _peaks.GetValueOrDefault(_currentWinnerId));
+                _audio.SetDefaultDevice(physicalId, SyncCommunicationRole);
+                var to = ResolveInfo(physicalId, _peaks.GetValueOrDefault(physicalId));
+                _currentWinnerId = physicalId;
+
+                Switched?.Invoke(this, new AutoSwitchEventArgs
+                {
+                    From = from,
+                    To = to,
+                    WinningLevel = 0f,
+                });
+            }
+            catch (Exception ex)
+            {
+                Error?.Invoke(this, ex);
+            }
         }
     }
 
     /// <summary>按优先级挑一个真实（非虚拟）设备；没有就返回 null。</summary>
-    private AudioDeviceInfo? BestPhysical(IReadOnlyList<AudioDeviceInfo> devices)
+    private string? BestPhysical()
+        => RecoveryPolicy.SelectPhysicalBest(BuildCandidates(), _priority);
+
+    /// <summary>把当前活动设备快照转成恢复判定用的候选（虚拟/真实在这里一次性判好）。</summary>
+    private List<RecoveryCandidate> BuildCandidates()
     {
-        var id = RecoveryPolicy.SelectPhysicalBest(ToCandidates(devices), _priority);
-        return id is null ? null : devices.First(d => d.Id == id);
+        var candidates = new List<RecoveryCandidate>(_activeIds.Count);
+        foreach (var id in _activeIds)
+        {
+            bool isVirtual = IsVirtualDevice(id);
+            candidates.Add(new RecoveryCandidate(id, _peaks.GetValueOrDefault(id), isVirtual));
+        }
+        return candidates;
     }
 
-    /// <summary>把设备快照转成恢复判定用的候选（虚拟/真实在这里一次性判好）。</summary>
-    private static List<RecoveryCandidate> ToCandidates(IReadOnlyList<AudioDeviceInfo> devices)
-        => devices.Select(d => new RecoveryCandidate(d.Id, d.PeakValue, VirtualDeviceDetector.IsVirtual(d))).ToList();
-
     /// <summary>默认设备消失时，立刻切到优先级最高的可用设备。</summary>
-    private void RecoverFromMissingDefault(IReadOnlyList<AudioDeviceInfo> devices)
+    private void RecoverFromMissingDefault()
     {
-        var targetId = RecoveryPolicy.SelectRecoveryTarget(ToCandidates(devices), _priority, _preferPhysical);
+        var targetId = RecoveryPolicy.SelectRecoveryTarget(BuildCandidates(), _priority, _preferPhysical);
         if (targetId is null) return;
-        var target = devices.First(d => d.Id == targetId);
 
         lock (_switchLock)
         {
@@ -305,10 +413,11 @@ public sealed class LevelMonitor : IDisposable
             {
                 // 注意：即使 _currentWinnerId 已经是它，也要真正去设一次默认设备，
                 // 否则「默认设备被外部改成已失效的那台」这种情况永远修不回来。
-                _audio.SetDefaultDevice(target.Id, SyncCommunicationRole);
+                _audio.SetDefaultDevice(targetId, SyncCommunicationRole);
 
-                bool changed = target.Id != _currentWinnerId;
-                _currentWinnerId = target.Id;
+                bool changed = targetId != _currentWinnerId;
+                var target = ResolveInfo(targetId, _peaks.GetValueOrDefault(targetId));
+                _currentWinnerId = targetId;
                 _pendingId = null;
                 _pendingCount = 0;
 

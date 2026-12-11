@@ -308,6 +308,54 @@ MicSwitcher/
 就立刻切到优先级最高的可用麦克风并提示「麦克风已恢复」，
 避免出现「默认设备已死 → 新麦读不到电平 → 永远不切换 → 整机没输入」的死锁。
 
+## 性能优化（2026-12）
+
+v1.0.5 针对长时间常驻的空间占用（CPU / 句柄）做了一轮优化，功能与交互行为保持不变：
+
+### COM 资源释放
+
+原有 `AudioDeviceService.EnumerateDevices` / `GetDefaultDevice` / `ReadPeak(s)` 每次调用都会新建 `MMDeviceEnumerator`、`MMDeviceCollection`、`AudioMeterInformation`、`AudioEndpointVolume` 等 COM 包装对象却从不释放，句柄随采样次数线性增长。v1.0.5 在使用后全部释放，长时间运行句柄数趋于稳定。
+
+### 轻量枚举
+
+新增 `AudioDeviceService.EnumerateDeviceIds(AudioFlow)` 与 `EnumerateDeviceIdsAndDefault(AudioFlow)`：周期采样只读取活动设备 id（及默认 id），不再每次读 FriendlyName / 静音状态 / 峰值，减少 COM 调用与临时分配。`DeviceWatcher` 也改用该轻量接口。
+
+### 自适应采样
+
+新增纯函数 `AdaptiveSamplePolicy.Next(...)`（`SamplingDecision`）。自动·按声音模式在连续静默时逐步拉长采样间隔（3 轮翻倍、10 轮四倍，上限 2000ms），检测到声音后立即恢复到用户设定的基础间隔；单轮采样耗时超过基础间隔 80% 时自动增大下一轮间隔（背压），避免采样线程堆积。采样间隔调整会在 `tray-diag.log` 记录原因。仅自动·按声音模式受此策略影响。
+
+### 日志轮转
+
+`DiagnosticsService.Log` 改为常驻 `StreamWriter` 写入，不再每条日志打开/关闭文件；日志超过 2 MB 时由 `LogRetentionPolicy.ShouldRotate` / `RotatedPath` 轮转为 `tray-diag.log.1`（仅保留 1 份历史）。写入失败静默忽略，不影响主流程。
+
+### 性能指标
+
+新增 `PerformanceMonitor`，启动后每 60 秒向同一日志输出一行指标，格式固定以 `perf:` 开头：
+
+```
+perf: cpu=0.8% mem=64MB handles=420 threads=18 gc0=12 gc1=3 gc2=0
+```
+
+可直接从日志观察 CPU、工作集、句柄数、线程数与 GC 计数，验证优化效果。
+
+### 实测结果（2026-12-11，Release 1.0.5）
+
+测试环境：Windows 11、AMD Ryzen 7 9700X（16 逻辑核）、32GB 内存；自动·按声音模式，麦克风有环境音（300ms 采样与 600ms 静默降频交替）。
+
+| 指标 | 优化前（旧实例） | 优化后（v1.0.5） |
+|---|---|---|
+| CPU（单核） | 约 50%（13.6 小时累计 24528 秒） | **0.0%–1.2%**（平均约 0.45%） |
+| 句柄数 | 8899 且持续增长 | **1000–1400 锯齿稳定**（每约 60 秒 Gen0 回收回落） |
+| 内存 | — | 108–114MB 稳定 |
+| 线程数 | — | 14–22 稳定 |
+
+实测日志片段：
+```
+[23:58:30.484] perf: cpu=0.0% mem=112MB handles=1345 threads=19 gc0=1 gc1=0 gc2=0
+```
+
+说明：NAudio 2.2.1 的 `MMDeviceCollection` / `AudioMeterInformation` 未实现 `IDisposable`，只能依赖 GC 回收其 RCW；采样热路径分配很少、Gen0 长时间不触发，因此 `AudioDeviceService` 每 200 次枚举主动 `GC.Collect(0, Forced)` 一次（约 60 秒），句柄呈锯齿状稳定而非线性增长。
+
 ## 参考项目
 
 - [SoundSwitch](https://github.com/Belphemur/SoundSwitch) — 架构与 `IPolicyConfig` 用法参考

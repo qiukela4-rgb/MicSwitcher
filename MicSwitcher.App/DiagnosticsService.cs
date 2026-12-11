@@ -1,14 +1,21 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Windows;
+using MicSwitcher.Core.Diagnostics;
 using MessageBox = System.Windows.MessageBox;
 
 namespace MicSwitcher.App;
 
 internal static class DiagnosticsService
 {
-    private static bool _diagInitialized;
+    // 常驻写入器：同一时刻只有一个日志写入者，所有 Log 调用串行化。
+    private static readonly object _writeLock = new();
+    private static StreamWriter? _writer;
+    private static long _currentLength;
+    private static string? _logPath;
+    private static bool _exitHooked;
 
     /// <summary>启动时检测进程完整性级别；Low/Untrusted 时提示托盘可能不显示。</summary>
     internal static void CheckIntegrityLevel()
@@ -100,23 +107,76 @@ internal static class DiagnosticsService
         return "未知";
     }
 
-    /// <summary>托盘诊断日志：写入 exe 同目录 tray-diag.log（每次启动覆盖），用于排查图标不显示。</summary>
+    /// <summary>托盘诊断日志：常驻写入器写入 exe 同目录 tray-diag.log（每次启动覆盖），超过 2MB 轮转为 .1。</summary>
     internal static void Log(string msg)
     {
         try
         {
-            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tray-diag.log");
             var line = $"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}";
-            if (!_diagInitialized)
+            lock (_writeLock)
             {
-                _diagInitialized = true;
-                File.WriteAllText(path, line);
-            }
-            else
-            {
-                File.AppendAllText(path, line);
+                EnsureWriterLocked();
+                if (_writer is null) return;
+
+                // 写入前判断：达到上限先轮转，保证只保留一份历史（.1）。
+                if (LogRetentionPolicy.ShouldRotate(_currentLength))
+                    RotateLocked();
+
+                if (_writer is null) return;
+                _writer.Write(line);
+                _currentLength += Encoding.UTF8.GetByteCount(line);
             }
         }
         catch { /* 日志失败不影响运行 */ }
+    }
+
+    /// <summary>退出前把缓冲区刷入磁盘。幂等，可在任意时刻调用。</summary>
+    internal static void Flush()
+    {
+        lock (_writeLock)
+        {
+            try { _writer?.Flush(); } catch { /* 刷盘失败忽略 */ }
+        }
+    }
+
+    private static void EnsureWriterLocked()
+    {
+        if (_writer != null) return;
+
+        _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tray-diag.log");
+        var stream = new FileStream(_logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        _currentLength = 0;
+
+        if (!_exitHooked)
+        {
+            _exitHooked = true;
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Flush();
+        }
+    }
+
+    private static void RotateLocked()
+    {
+        try { _writer?.Flush(); } catch { }
+        try { _writer?.Dispose(); } catch { }
+        _writer = null;
+
+        try
+        {
+            if (_logPath != null && File.Exists(_logPath))
+                File.Move(_logPath, LogRetentionPolicy.RotatedPath(_logPath), overwrite: true);
+        }
+        catch { /* 轮转失败不阻断写入 */ }
+
+        _currentLength = 0;
+        try
+        {
+            if (_logPath != null)
+            {
+                var stream = new FileStream(_logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            }
+        }
+        catch { _writer = null; }
     }
 }

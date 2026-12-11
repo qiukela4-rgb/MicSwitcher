@@ -51,6 +51,10 @@ public sealed class DevicePeakReader : IDisposable
     {
         if (_disposed) return;
 
+        // 热路径：设备集合与当前通道完全一致、且没有到期待重试的失败通道时，
+        // 不分配任何集合、也不停止/启动采集流，直接返回。
+        if (IsUpToDate(deviceIds)) return;
+
         var wanted = deviceIds.ToHashSet();
         var toStop = new List<Channel>();
         var toStart = new Dictionary<string, int>();   // 设备 id → 已尝试次数
@@ -103,6 +107,35 @@ public sealed class DevicePeakReader : IDisposable
             }
 
             if (!keep) StopChannel(ch);
+        }
+    }
+
+    /// <summary>
+    /// 判断传入的设备集合是否与当前通道完全一致，且没有任何到期需要重试的失败通道。
+    /// 用于 Sync 的快速返回：集合未变化时无需启停任何采集流。
+    /// </summary>
+    private bool IsUpToDate(IEnumerable<string> deviceIds)
+    {
+        lock (_gate)
+        {
+            int count = 0;
+            foreach (var id in deviceIds)
+            {
+                count++;
+                if (!_channels.ContainsKey(id)) return false;
+            }
+            if (count != _channels.Count) return false;
+
+            var now = DateTime.UtcNow;
+            foreach (var ch in _channels.Values)
+            {
+                if (ch.Failed && ch.Retryable && ch.Attempts < MaxAttempts
+                    && now - ch.LastAttemptUtc >= RetryInterval)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
