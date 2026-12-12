@@ -44,6 +44,10 @@ public sealed class LevelMonitor : IDisposable
     private List<string> _priority = new();      // 设备优先级顺序（默认设备失效时的兜底）
     private bool _preferPhysical = true;         // 都没声音时优先占住真实设备
     private int _sampleSeq;                      // 采样计数（用于周期性输出电平跟踪）
+    private int _switchCooldownMs = 5000;        // 两次自动切换之间的最小间隔
+    private int _physicalFallbackQuietSamples = 5; // 虚拟→真实回退所需的连续静默轮数
+    private int _quietStreak;                    // 连续静默轮数（用于回退门槛）
+    private long _lastSwitchStopwatchTs = -1;    // 上次成功切换的 Stopwatch 时间戳（-1=从未切换）
 
     private string? _currentWinnerId;
     private string? _pendingId;            // 防抖计数目标
@@ -89,7 +93,8 @@ public sealed class LevelMonitor : IDisposable
     /// <summary>运行时调整灵敏度参数与排除列表（立即生效，不需要重启）。</summary>
     public void Configure(int? intervalMs = null, float? silenceThreshold = null,
         int? debounceSamples = null, IEnumerable<string>? excludedDevices = null,
-        IEnumerable<string>? priorityOrder = null, bool? preferPhysicalDevices = null)
+        IEnumerable<string>? priorityOrder = null, bool? preferPhysicalDevices = null,
+        int? switchCooldownMs = null, int? physicalFallbackQuietSamples = null)
     {
         if (priorityOrder is not null) _priority = priorityOrder.ToList();
         if (preferPhysicalDevices is { } pf) _preferPhysical = pf;
@@ -101,6 +106,8 @@ public sealed class LevelMonitor : IDisposable
             _pendingCount = 0;
         }
         if (excludedDevices is not null) _excluded = excludedDevices.ToHashSet();
+        if (switchCooldownMs is { } sc) _switchCooldownMs = Math.Clamp(sc, 0, 60000);
+        if (physicalFallbackQuietSamples is { } qs) _physicalFallbackQuietSamples = Math.Clamp(qs, 1, 100);
         if (intervalMs is { } iv && iv > 0)
         {
             _baseIntervalMs = Math.Max(50, iv);
@@ -121,6 +128,8 @@ public sealed class LevelMonitor : IDisposable
         _currentWinnerId = _audio.GetDefaultDeviceId(AudioFlow.Capture);
         _pendingId = null;
         _pendingCount = 0;
+        _quietStreak = 0;
+        _lastSwitchStopwatchTs = -1;
         _timer.Start();
     }
 
@@ -134,6 +143,8 @@ public sealed class LevelMonitor : IDisposable
         _idleStreak = 0;
         _pendingId = null;
         _pendingCount = 0;
+        _quietStreak = 0;
+        _lastSwitchStopwatchTs = -1;
         _peakReader.Sync(Array.Empty<string>());   // 关掉所有实测通道
     }
 
@@ -265,29 +276,45 @@ public sealed class LevelMonitor : IDisposable
 
             if (decision.Reason == DecisionReason.Silent)
             {
+                // 累计连续静默轮数：只有连续静默达到门槛才允许虚拟→真实回退
+                _quietStreak++;
                 // 没人说话：如果现在占的是虚拟声卡，就换到真实设备上待命
                 TryPreferPhysical();
                 return hadSignal;
             }
 
+            _quietStreak = 0;   // 本轮检测到有效电平，清零连续静默计数
+
             if (decision.Action != SwitchAction.Switch || decision.BestId is null)
                 return hadSignal;   // 无需切换，防抖状态已写回
 
-            // 防抖通过，执行切换
+            // 防抖通过，执行切换；但冷却未到就先不切，避免真实/虚拟麦频繁拉锯
             var bestId = decision.BestId;
+            if (!CooldownAllowsSwitch())
+            {
+                Trace?.Invoke($"切换冷却中，暂不切换（已过 {ElapsedSinceLastSwitchMs()}ms，冷却={_switchCooldownMs}ms）");
+                return hadSignal;
+            }
+
             try
             {
-                _audio.SetDefaultDevice(bestId, SyncCommunicationRole);
-
                 AudioDeviceInfo? from = null;
                 if (_currentWinnerId is not null && _activeIds.Contains(_currentWinnerId))
                     from = ResolveInfo(_currentWinnerId, _averages.GetValueOrDefault(_currentWinnerId));
+
+                string fromName = from?.FriendlyName
+                    ?? (_currentWinnerId is null ? "未知" : ShortId(_currentWinnerId));
+
+                _audio.SetDefaultDevice(bestId, SyncCommunicationRole);
+                RecordSwitch();
+
+                var to = ResolveInfo(bestId, _averages.GetValueOrDefault(bestId));
+                Trace?.Invoke($"自动切换: {fromName} → {to.FriendlyName}（原因=DebouncePassed，冷却={_switchCooldownMs}ms）");
 
                 _currentWinnerId = bestId;
 
                 if (from is not null)
                 {
-                    var to = ResolveInfo(bestId, _averages.GetValueOrDefault(bestId));
                     Switched?.Invoke(this, new AutoSwitchEventArgs
                     {
                         From = from,
@@ -355,6 +382,8 @@ public sealed class LevelMonitor : IDisposable
         if (!_preferPhysical) return;
         if (_currentWinnerId is null || !_activeIds.Contains(_currentWinnerId)) return;
         if (!IsVirtualDevice(_currentWinnerId)) return;   // 已经是真实设备，不动
+        // 连续静默未达门槛先不动：虚拟声卡短暂出声后立刻回退会造成来回拉锯
+        if (!SwitchCooldownPolicy.ShouldFallbackToPhysical(_quietStreak, _physicalFallbackQuietSamples)) return;
 
         var physicalId = BestPhysical();
         if (physicalId is null || physicalId == _currentWinnerId) return;
@@ -363,13 +392,18 @@ public sealed class LevelMonitor : IDisposable
         {
             if (!_preferPhysical || _currentWinnerId is null || !_activeIds.Contains(_currentWinnerId)) return;
             if (!IsVirtualDevice(_currentWinnerId)) return;
+            if (!SwitchCooldownPolicy.ShouldFallbackToPhysical(_quietStreak, _physicalFallbackQuietSamples)) return;
+            if (!CooldownAllowsSwitch()) return;
 
             try
             {
                 var from = ResolveInfo(_currentWinnerId, _peaks.GetValueOrDefault(_currentWinnerId));
                 _audio.SetDefaultDevice(physicalId, SyncCommunicationRole);
+                RecordSwitch();
                 var to = ResolveInfo(physicalId, _peaks.GetValueOrDefault(physicalId));
                 _currentWinnerId = physicalId;
+
+                Trace?.Invoke($"自动切换: {from.FriendlyName} → {to.FriendlyName}（原因=PreferPhysical，冷却={_switchCooldownMs}ms）");
 
                 Switched?.Invoke(this, new AutoSwitchEventArgs
                 {
@@ -414,12 +448,19 @@ public sealed class LevelMonitor : IDisposable
                 // 注意：即使 _currentWinnerId 已经是它，也要真正去设一次默认设备，
                 // 否则「默认设备被外部改成已失效的那台」这种情况永远修不回来。
                 _audio.SetDefaultDevice(targetId, SyncCommunicationRole);
+                RecordSwitch();
 
                 bool changed = targetId != _currentWinnerId;
                 var target = ResolveInfo(targetId, _peaks.GetValueOrDefault(targetId));
+                string fromName = _currentWinnerId is null
+                    ? "未知"
+                    : ResolveInfo(_currentWinnerId, _peaks.GetValueOrDefault(_currentWinnerId)).FriendlyName;
                 _currentWinnerId = targetId;
                 _pendingId = null;
                 _pendingCount = 0;
+                _quietStreak = 0;
+
+                Trace?.Invoke($"自动切换: {fromName} → {target.FriendlyName}（原因=DefaultMissing，冷却={_switchCooldownMs}ms）");
 
                 if (changed)
                 {
@@ -437,6 +478,20 @@ public sealed class LevelMonitor : IDisposable
             }
         }
     }
+
+    /// <summary>返回距上次成功切换已过去的毫秒数；从未切换返回 -1。</summary>
+    private long ElapsedSinceLastSwitchMs()
+    {
+        if (_lastSwitchStopwatchTs < 0) return -1;
+        return (long)((Stopwatch.GetTimestamp() - _lastSwitchStopwatchTs) * 1000.0 / Stopwatch.Frequency);
+    }
+
+    /// <summary>当前是否已过切换冷却。</summary>
+    private bool CooldownAllowsSwitch()
+        => SwitchCooldownPolicy.CanSwitch(ElapsedSinceLastSwitchMs(), _switchCooldownMs);
+
+    /// <summary>记录一次成功切换的时间戳（用于冷却计算）。</summary>
+    private void RecordSwitch() => _lastSwitchStopwatchTs = Stopwatch.GetTimestamp();
 
     public void Dispose()
     {

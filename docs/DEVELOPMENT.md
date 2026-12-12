@@ -134,13 +134,14 @@ Windows 麦克风切换工具（个人自用 + 学习），C# + WPF 实现。
 
 ## 测试
 
-`test.cmd` 跑全套 xunit 用例，当前 **103 个全部通过**，约 0.5 秒。
+`test.cmd` 跑全套 xunit 用例，当前 **150 个全部通过**，约 0.5 秒。
 
 | 测试类 | 用例 | 覆盖什么 |
 |---|---|---|
 | `HotkeyGestureTests` | 11 | 热键文本解析与格式化往返、非法输入拒绝 |
 | `DevicePeakReaderTests` | 15 | float32 与 8/16/24/32-bit PCM 峰值解码、扩展格式归一化、不支持位深 |
 | `SwitchPolicyTests` | 15 | 自动切换判定：静音、防抖、相对判据、平局、候选换人 |
+| `SwitchCooldownPolicyTests` | 10 | 切换冷却与虚拟→真实回退门槛：边界值、未达门槛、首切放行 |
 | `RecoveryPolicyTests` | 12 | 默认设备失效时的恢复目标：优先级、电平、全虚拟退化 |
 | `VirtualDeviceDetectorTests` | 16 | 虚拟声卡关键字识别（正例与真实麦克风反例） |
 | `ArrivalPolicyTests` | 9 | 新设备接入比对：空枚举保留基线、拔了再插算新到 |
@@ -225,6 +226,7 @@ MicSwitcher/
 │   │   ├── DevicePeakReader.cs       # 每设备开共享模式 WasapiCapture 实测峰值
 │   │   └── VirtualDeviceDetector.cs  # 按设备名识别虚拟声卡
 │   ├── AutoSwitch/SwitchPolicy.cs    # 切换判定规则（纯函数，可单测）
+│   ├── AutoSwitch/SwitchCooldownPolicy.cs # 切换冷却与虚拟→真实回退门槛（纯函数，可单测）
 │   ├── AutoSwitch/RecoveryPolicy.cs  # 默认设备失效时选谁接手（纯函数，可单测）
 │   ├── AutoSwitch/ArrivalPolicy.cs   # 新设备接入比对（纯函数，可单测）
 │   ├── AutoSwitch/LevelMonitor.cs    # 自动策略①：按电平选最佳麦
@@ -302,6 +304,12 @@ MicSwitcher/
 在「都没声音」时不会一直占着默认麦克风——程序会自动切到一个真实设备待命；
 一旦虚拟声卡真的收到声音（比如手机连上了），又会切过去。
 可在「设置 → 自动模式」里用「优先使用真实设备」关掉这个行为。
+
+**切换冷却与回退门槛（v1.0.6）**：为消除「真实麦 ↔ 虚拟声卡」频繁拉锯，自动切换引擎加了两道门槛（规则抽在纯函数 `SwitchCooldownPolicy`，可单测）：
+- **冷却**：每次切换成功后用 `Stopwatch` 记录时间戳（单调时钟，不受系统时间调整影响），下一次自动切换需至少间隔 `SwitchCooldownMs`（默认 5000ms，夹取 0–60000）。防抖切换与虚拟→真实回退两条路径都受约束。
+- **连续静默门槛**：`Silent` 分支累加连续静默轮数，只有连续静默达到 `PhysicalFallbackQuietSamples`（默认 5，夹取 1–100）才允许 `TryPreferPhysical` 回退到真实设备；任一轮检测到有效电平就把计数清零。
+- **紧急恢复不受限**：`RecoverFromMissingDefault()` 保持立即执行，不受冷却与静默门槛约束，保证默认麦失效时不断音。
+- 每次实际切换都会向 `tray-diag.log` 输出 `自动切换: 源 → 目标（原因=DebouncePassed/PreferPhysical/DefaultMissing，冷却=…ms）`。
 
 **默认设备失效的兜底**：每次采样会先检查「当前默认麦克风是否还在可用设备里」。
 如果默认设备被禁用/拔掉（此时剩下的麦克风因为不是默认设备，电平可能一直读到 0），

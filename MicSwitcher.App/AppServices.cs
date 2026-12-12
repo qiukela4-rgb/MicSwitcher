@@ -65,7 +65,9 @@ public sealed class AppServices : IDisposable
             debounceSamples: Config.DebounceSamples,
             excludedDevices: Config.ExcludedDevices,
             priorityOrder: Config.DevicePriority,
-            preferPhysicalDevices: Config.PreferPhysicalDevices);
+            preferPhysicalDevices: Config.PreferPhysicalDevices,
+            switchCooldownMs: Config.SwitchCooldownMs,
+            physicalFallbackQuietSamples: Config.PhysicalFallbackQuietSamples);
     }
 
     // ---------- 模式 ----------

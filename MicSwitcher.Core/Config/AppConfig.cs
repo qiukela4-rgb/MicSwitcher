@@ -124,6 +124,12 @@ public sealed class AppConfig
     /// <summary>都没声音时优先使用真实设备（不被虚拟声卡占着）。</summary>
     public bool PreferPhysicalDevices { get; set; } = true;
 
+    /// <summary>两次自动切换之间的最小冷却（毫秒），避免真实/虚拟麦频繁拉锯。</summary>
+    public int SwitchCooldownMs { get; set; } = 5000;
+
+    /// <summary>虚拟声卡回退到真实设备所需的连续静默采样轮数。</summary>
+    public int PhysicalFallbackQuietSamples { get; set; } = 5;
+
     // ---------- 设备 ----------
 
     /// <summary>设备别名：设备 Id → 显示名。</summary>
