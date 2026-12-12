@@ -77,4 +77,36 @@ public class SwitchCooldownPolicyTests
         // 负数当作 0：门槛 5 时仍不回退
         Assert.False(SwitchCooldownPolicy.ShouldFallbackToPhysical(-3, 5));
     }
+
+    // ---------- CanResumePhysical：真实设备接管门槛 ----------
+
+    [Fact]
+    public void 候选电平达到门槛时允许接管()
+    {
+        Assert.True(SwitchCooldownPolicy.CanResumePhysical(0.015f, 0.015f));
+        Assert.True(SwitchCooldownPolicy.CanResumePhysical(0.02f, 0.015f));
+    }
+
+    [Fact]
+    public void 候选电平低于门槛时不接管()
+    {
+        // 真实设备恒为 0（只开虚拟麦）时不应回切真实麦
+        Assert.False(SwitchCooldownPolicy.CanResumePhysical(0.014f, 0.015f));
+        Assert.False(SwitchCooldownPolicy.CanResumePhysical(0f, 0.015f));
+    }
+
+    [Fact]
+    public void 门槛为零或负数时不限制接管()
+    {
+        Assert.True(SwitchCooldownPolicy.CanResumePhysical(0f, 0f));
+        Assert.True(SwitchCooldownPolicy.CanResumePhysical(0f, -0.01f));
+    }
+
+    [Fact]
+    public void 候选电平为负时按零处理()
+    {
+        // 负数当作 0：门槛 0.015 时不接管；门槛关闭时仍允许
+        Assert.False(SwitchCooldownPolicy.CanResumePhysical(-5f, 0.015f));
+        Assert.True(SwitchCooldownPolicy.CanResumePhysical(-5f, 0f));
+    }
 }

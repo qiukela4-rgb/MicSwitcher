@@ -67,7 +67,8 @@ public sealed class AppServices : IDisposable
             priorityOrder: Config.DevicePriority,
             preferPhysicalDevices: Config.PreferPhysicalDevices,
             switchCooldownMs: Config.SwitchCooldownMs,
-            physicalFallbackQuietSamples: Config.PhysicalFallbackQuietSamples);
+            physicalFallbackQuietSamples: Config.PhysicalFallbackQuietSamples,
+            physicalResumeThreshold: Config.PhysicalResumeThreshold);
     }
 
     // ---------- 模式 ----------

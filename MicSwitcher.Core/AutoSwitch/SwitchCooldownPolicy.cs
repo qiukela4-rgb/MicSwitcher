@@ -32,4 +32,17 @@ public static class SwitchCooldownPolicy
         if (quietStreak < 0) quietStreak = 0;
         return quietStreak >= requiredQuietSamples;
     }
+
+    /// <summary>
+    /// 虚拟→真实切换前，判断真实候选设备的窗口平均电平是否达到接管门槛。
+    /// 真实设备没输入时（例如用户只开虚拟麦、真实 USB 麦恒为 0），不应回切真实设备。
+    /// </summary>
+    /// <param name="candidateAverage">真实候选设备的窗口平均电平；负数按 0 处理。</param>
+    /// <param name="resumeThreshold">接管门槛；非正数表示不限制。</param>
+    public static bool CanResumePhysical(float candidateAverage, float resumeThreshold)
+    {
+        if (resumeThreshold <= 0f) return true;        // 门槛关闭
+        if (candidateAverage < 0f) candidateAverage = 0f;
+        return candidateAverage >= resumeThreshold;
+    }
 }

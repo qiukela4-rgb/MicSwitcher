@@ -130,6 +130,9 @@ public sealed class AppConfig
     /// <summary>虚拟声卡回退到真实设备所需的连续静默采样轮数。</summary>
     public int PhysicalFallbackQuietSamples { get; set; } = 5;
 
+    /// <summary>虚拟→真实切换所需的最小真实设备窗口平均电平（低于则保持虚拟）。</summary>
+    public float PhysicalResumeThreshold { get; set; } = 0.015f;
+
     // ---------- 设备 ----------
 
     /// <summary>设备别名：设备 Id → 显示名。</summary>

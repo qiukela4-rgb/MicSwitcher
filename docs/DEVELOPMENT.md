@@ -134,14 +134,14 @@ Windows 麦克风切换工具（个人自用 + 学习），C# + WPF 实现。
 
 ## 测试
 
-`test.cmd` 跑全套 xunit 用例，当前 **150 个全部通过**，约 0.5 秒。
+`test.cmd` 跑全套 xunit 用例，当前 **154 个全部通过**，约 0.5 秒。
 
 | 测试类 | 用例 | 覆盖什么 |
 |---|---|---|
 | `HotkeyGestureTests` | 11 | 热键文本解析与格式化往返、非法输入拒绝 |
 | `DevicePeakReaderTests` | 15 | float32 与 8/16/24/32-bit PCM 峰值解码、扩展格式归一化、不支持位深 |
 | `SwitchPolicyTests` | 15 | 自动切换判定：静音、防抖、相对判据、平局、候选换人 |
-| `SwitchCooldownPolicyTests` | 10 | 切换冷却与虚拟→真实回退门槛：边界值、未达门槛、首切放行 |
+| `SwitchCooldownPolicyTests` | 14 | 切换冷却、虚拟→真实回退门槛与真实设备接管门槛：边界值、未达门槛、首切放行 |
 | `RecoveryPolicyTests` | 12 | 默认设备失效时的恢复目标：优先级、电平、全虚拟退化 |
 | `VirtualDeviceDetectorTests` | 16 | 虚拟声卡关键字识别（正例与真实麦克风反例） |
 | `ArrivalPolicyTests` | 9 | 新设备接入比对：空枚举保留基线、拔了再插算新到 |
@@ -310,6 +310,12 @@ MicSwitcher/
 - **连续静默门槛**：`Silent` 分支累加连续静默轮数，只有连续静默达到 `PhysicalFallbackQuietSamples`（默认 5，夹取 1–100）才允许 `TryPreferPhysical` 回退到真实设备；任一轮检测到有效电平就把计数清零。
 - **紧急恢复不受限**：`RecoverFromMissingDefault()` 保持立即执行，不受冷却与静默门槛约束，保证默认麦失效时不断音。
 - 每次实际切换都会向 `tray-diag.log` 输出 `自动切换: 源 → 目标（原因=DebouncePassed/PreferPhysical/DefaultMissing，冷却=…ms）`。
+
+**真实设备接管门槛（v1.0.7）**：v1.0.6 解决了「虚拟声卡一安静就被踢回真实麦」的抖动，但只开虚拟麦时真实 USB 麦电平恒为 0，静默达门槛后仍会被让位切回真实麦，形成新的循环。为此给「虚拟→真实」切换加了**真实设备有效输入门槛**（纯函数 `SwitchCooldownPolicy.CanResumePhysical`）：
+- 当当前默认是虚拟设备、目标为真实设备时，要求目标设备的窗口平均电平 ≥ `PhysicalResumeThreshold`（默认 0.015，夹取 0.001–0.5）才允许切换；
+- `TryPreferPhysical()` 让位路径与按电平的防抖切换路径都应用该门槛；
+- 被拦截时向 `tray-diag.log` 输出 `真实设备输入不足: {设备} 窗口平均=… < 门槛=…，保持虚拟`，每轮最多一行；
+- 用户对着真实麦正常说话（≥ 1.5%）时仍可按防抖/让位规则切回真实设备。
 
 **默认设备失效的兜底**：每次采样会先检查「当前默认麦克风是否还在可用设备里」。
 如果默认设备被禁用/拔掉（此时剩下的麦克风因为不是默认设备，电平可能一直读到 0），

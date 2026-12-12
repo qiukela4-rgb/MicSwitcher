@@ -46,6 +46,7 @@ public sealed class LevelMonitor : IDisposable
     private int _sampleSeq;                      // 采样计数（用于周期性输出电平跟踪）
     private int _switchCooldownMs = 5000;        // 两次自动切换之间的最小间隔
     private int _physicalFallbackQuietSamples = 5; // 虚拟→真实回退所需的连续静默轮数
+    private float _physicalResumeThreshold = 0.015f; // 虚拟→真实切换所需的最小真实设备窗口平均电平
     private int _quietStreak;                    // 连续静默轮数（用于回退门槛）
     private long _lastSwitchStopwatchTs = -1;    // 上次成功切换的 Stopwatch 时间戳（-1=从未切换）
 
@@ -94,7 +95,8 @@ public sealed class LevelMonitor : IDisposable
     public void Configure(int? intervalMs = null, float? silenceThreshold = null,
         int? debounceSamples = null, IEnumerable<string>? excludedDevices = null,
         IEnumerable<string>? priorityOrder = null, bool? preferPhysicalDevices = null,
-        int? switchCooldownMs = null, int? physicalFallbackQuietSamples = null)
+        int? switchCooldownMs = null, int? physicalFallbackQuietSamples = null,
+        float? physicalResumeThreshold = null)
     {
         if (priorityOrder is not null) _priority = priorityOrder.ToList();
         if (preferPhysicalDevices is { } pf) _preferPhysical = pf;
@@ -108,6 +110,7 @@ public sealed class LevelMonitor : IDisposable
         if (excludedDevices is not null) _excluded = excludedDevices.ToHashSet();
         if (switchCooldownMs is { } sc) _switchCooldownMs = Math.Clamp(sc, 0, 60000);
         if (physicalFallbackQuietSamples is { } qs) _physicalFallbackQuietSamples = Math.Clamp(qs, 1, 100);
+        if (physicalResumeThreshold is { } prt) _physicalResumeThreshold = Math.Clamp(prt, 0.001f, 0.5f);
         if (intervalMs is { } iv && iv > 0)
         {
             _baseIntervalMs = Math.Max(50, iv);
@@ -296,6 +299,17 @@ public sealed class LevelMonitor : IDisposable
                 return hadSignal;
             }
 
+            // 虚拟→真实：目标真实设备必须有有效输入，否则保持虚拟（避免只开虚拟麦时被误切）
+            if (_currentWinnerId is not null && IsVirtualDevice(_currentWinnerId) && !IsVirtualDevice(bestId))
+            {
+                float targetAvg = _averages.GetValueOrDefault(bestId);
+                if (!SwitchCooldownPolicy.CanResumePhysical(targetAvg, _physicalResumeThreshold))
+                {
+                    Trace?.Invoke($"真实设备输入不足: {ShortId(bestId)} 窗口平均={targetAvg:0.0000} < 门槛={_physicalResumeThreshold:0.0000}，保持虚拟");
+                    return hadSignal;
+                }
+            }
+
             try
             {
                 AudioDeviceInfo? from = null;
@@ -394,6 +408,14 @@ public sealed class LevelMonitor : IDisposable
             if (!IsVirtualDevice(_currentWinnerId)) return;
             if (!SwitchCooldownPolicy.ShouldFallbackToPhysical(_quietStreak, _physicalFallbackQuietSamples)) return;
             if (!CooldownAllowsSwitch()) return;
+
+            // 真实设备必须有有效输入才回切，否则只开虚拟麦时会被反复误切回真实麦
+            float physicalAvg = _averages.GetValueOrDefault(physicalId);
+            if (!SwitchCooldownPolicy.CanResumePhysical(physicalAvg, _physicalResumeThreshold))
+            {
+                Trace?.Invoke($"真实设备输入不足: {ShortId(physicalId)} 窗口平均={physicalAvg:0.0000} < 门槛={_physicalResumeThreshold:0.0000}，保持虚拟");
+                return;
+            }
 
             try
             {
